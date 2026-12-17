@@ -279,3 +279,84 @@ func TestUpgradeFetch(t *testing.T) {
 			"* mynewt-dummy-repo-05: %s, 3.0.0", commit04, commit05),
 		strings.Join(lines, "\n"))
 }
+
+// Tags moved upstream must not fail the upgrade, and a moved tag the repo is
+// pinned to must be followed.
+func TestUpgradeMovedTag(t *testing.T) {
+	env := dummyReposEnv(t)
+	env = append(env,
+		"GIT_AUTHOR_NAME=newt test", "GIT_AUTHOR_EMAIL=test@dummy.invalid",
+		"GIT_COMMITTER_NAME=newt test",
+		"GIT_COMMITTER_EMAIL=test@dummy.invalid")
+
+	// dummyReposEnv keeps the repos next to the git config.
+	reposDir := ""
+	for _, e := range env {
+		if v := strings.TrimPrefix(e, "GIT_CONFIG_GLOBAL="); v != e {
+			reposDir = filepath.Dir(v)
+		}
+	}
+
+	// External repo (without repository.yml) with commit A tagged v1.0.0
+	// and v2.0.0.
+	const name = "mynewt-dummy-external"
+	runGit(t, env, nil, "init", "-q", "--bare",
+		filepath.Join(reposDir, name+".git"))
+	clone := filepath.Join(t.TempDir(), name)
+	runGit(t, env, nil, "init", "-q", "-b", "master", clone)
+	runGit(t, env, nil, "-C", clone, "remote", "add", "origin",
+		dummyRepoURL+name+".git")
+	runGit(t, env, nil, "-C", clone, "commit", "-q", "--allow-empty",
+		"-m", "commit A")
+	commitA := runGit(t, env, nil, "-C", clone, "rev-parse", "HEAD")
+	runGit(t, env, nil, "-C", clone, "tag", "-a", "-m", "v1.0.0", "v1.0.0")
+	runGit(t, env, nil, "-C", clone, "tag", "-a", "-m", "v2.0.0", "v2.0.0")
+	runGit(t, env, nil, "-C", clone, "push", "-q", "origin", "master",
+		"--tags")
+
+	projDir := t.TempDir()
+	projYml := filepath.Join(projDir, "project.yml")
+	writeProject := func(vers string) {
+		t.Helper()
+
+		yml := fmt.Sprintf("project.name: external\n\n"+
+			"repository.%s:\n"+
+			"   type: git\n"+
+			"   vers: %s-commit\n"+
+			"   url: '%s%s.git'\n", name, vers, dummyRepoURL, name)
+		if err := os.WriteFile(projYml, []byte(yml), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	repoDir := filepath.Join(projDir, "repos", name)
+	checkRev := func(rev string, want string) {
+		t.Helper()
+
+		checkOutput(t, rev, want,
+			runGit(t, env, nil, "-C", repoDir, "rev-parse", rev+"^{commit}"))
+	}
+
+	writeProject("v1.0.0")
+	newtOutput(t, projDir, env, "upgrade")
+	checkRev("HEAD", commitA)
+
+	// Upstream adds commit B tagged v1.1.0 and moves v2.0.0 to it.
+	runGit(t, env, nil, "-C", clone, "commit", "-q", "--allow-empty",
+		"-m", "commit B")
+	commitB := runGit(t, env, nil, "-C", clone, "rev-parse", "HEAD")
+	runGit(t, env, nil, "-C", clone, "tag", "-a", "-m", "v1.1.0", "v1.1.0")
+	runGit(t, env, nil, "-C", clone, "tag", "-f", "-a", "-m", "v2.0.0",
+		"v2.0.0")
+	runGit(t, env, nil, "-C", clone, "push", "-q", "origin", "master",
+		"v1.1.0")
+	runGit(t, env, nil, "-C", clone, "push", "-q", "-f", "origin", "v2.0.0")
+
+	writeProject("v1.1.0")
+	newtOutput(t, projDir, env, "upgrade")
+	checkRev("HEAD", commitB)
+
+	writeProject("v2.0.0")
+	newtOutput(t, projDir, env, "upgrade")
+	checkRev("HEAD", commitB)
+}
