@@ -1,6 +1,6 @@
 # RELEASE NOTES
 
-10 July 2026 - Apache Newt v1.15.0
+17 December 2026 - Apache Newt v1.16.0
 
 Apache Newt is the build and package management tool of the Apache Mynewt
 project.
