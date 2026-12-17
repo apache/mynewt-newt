@@ -1,0 +1,218 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#  http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+
+# Builds the newt convenience binaries for a release candidate tag
+# (e.g. mynewt_1_16_0_rc1_tag) or for a branch such as master.
+#
+# The result is a single artifact with one tgz per platform, ready to
+# be signed by the release manager. Signing is done locally, never here.
+
+name: Release binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Tag (mynewt_X_Y_Z_rcN_tag) or branch to build'
+        required: true
+        default: 'master'
+      go-version:
+        description: 'Go version used for all platforms'
+        required: true
+        default: 'stable'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.ver.outputs.sha }}
+      short: ${{ steps.ver.outputs.short }}
+      date: ${{ steps.ver.outputs.date }}
+      epoch: ${{ steps.ver.outputs.epoch }}
+      src_version: ${{ steps.ver.outputs.src_version }}
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Resolve version
+        id: ver
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          sha=$(git rev-parse HEAD)
+          short=$(git rev-parse --short=9 HEAD)
+          epoch=$(git log -1 --format=%ct)
+          date=$(TZ=UTC git log -1 --format=%cd --date=format-local:%F_%R)
+          src_version=$(sed -n 's/^var NewtVersionStr = "\(.*\)"$/\1/p' \
+                        newt/newtutil/newtutil.go)
+          if [ -z "$src_version" ]; then
+              echo "::error::Cannot read NewtVersionStr from source"
+              exit 1
+          fi
+
+          re='^mynewt_([0-9]+)_([0-9]+)_([0-9]+)(_rc[0-9]+)?_tag$'
+          if [[ "$REF" =~ $re ]]; then
+              version="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
+              if [ "$src_version" != "$version" ]; then
+                  echo "::error::Tag $REF is $version but source says $src_version"
+                  exit 1
+              fi
+          else
+              version="${src_version}-${short}"
+          fi
+
+          {
+              echo "sha=$sha"
+              echo "short=$short"
+              echo "epoch=$epoch"
+              echo "date=$date"
+              echo "src_version=$src_version"
+              echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+          {
+              echo "### newt $version"
+              echo ""
+              echo "- ref: \`$REF\`"
+              echo "- commit: \`$sha\`"
+              echo "- commit date (UTC): $date"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build (${{ matrix.goos }}-${{ matrix.goarch }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest,  goos: linux,   goarch: amd64, exe: newt }
+          - { runner: windows-latest, goos: windows, goarch: amd64, exe: newt.exe }
+          - { runner: macos-latest,   goos: darwin,  goarch: arm64, exe: newt }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+      CGO_ENABLED: '0'
+      EXE: ${{ matrix.exe }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      SHORT: ${{ needs.prepare.outputs.short }}
+      DATE: ${{ needs.prepare.outputs.date }}
+      SRC_VERSION: ${{ needs.prepare.outputs.src_version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ inputs.go-version }}
+          cache: false
+      - name: Build
+        run: |
+          go version
+          pkg=mynewt.apache.org/newt/newt/newtutil
+          go build -trimpath -o "dist/$EXE" \
+              -ldflags "-X $pkg.NewtGitHash=$SHORT -X $pkg.NewtDate=$DATE" \
+              ./newt
+      - name: Smoke test
+        run: |
+          set -o pipefail
+          bin="./dist/$EXE"
+
+          info=$(go version -m "$bin")
+          echo "$info"
+          for want in "GOOS=$GOOS" "GOARCH=$GOARCH" "CGO_ENABLED=$CGO_ENABLED" \
+                      "vcs.revision=$SHA" "vcs.modified=false"; do
+              if ! grep -qE "^[[:space:]]+build[[:space:]]+${want}\$" <<< "$info"; then
+                  echo "::error::$EXE: build info lacks $want"
+                  exit 1
+              fi
+          done
+
+          "$bin" help > /dev/null
+          out=$("$bin" version | tr -d '\r')
+          echo "$out"
+          want="Apache Newt $SRC_VERSION / $SHORT / $DATE"
+          if [ "$out" != "$want" ]; then
+              echo "::error::newt version printed '$out', expected '$want'"
+              exit 1
+          fi
+          sha256sum "$bin" 2>/dev/null || shasum -a 256 "$bin"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/${{ matrix.exe }}
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    name: Package
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      EPOCH: ${{ needs.prepare.outputs.epoch }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: bin-*
+          path: bin
+      - name: Create tarballs
+        run: |
+          mkdir out
+          for d in bin/bin-*; do
+              plat=${d#bin/bin-}
+              name="apache-mynewt-newt-bin-${plat}-${VERSION}"
+              mkdir "$name"
+              cp LICENSE NOTICE README.md RELEASE_NOTES.md "$name"/
+              chmod 644 "$name"/*
+              # Artifacts do not keep file modes, set the exec bit here.
+              install -m 755 "$d"/newt* "$name"/
+              tar --sort=name --mtime="@$EPOCH" --owner=0 --group=0 \
+                  --numeric-owner -cf - "$name" | gzip -9n > "out/$name.tgz"
+              tar -tvzf "out/$name.tgz"
+          done
+          {
+              echo '```'
+              (cd out && sha512sum *.tgz)
+              echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: apache-mynewt-newt-bin-${{ needs.prepare.outputs.version }}
+          path: out/*.tgz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
