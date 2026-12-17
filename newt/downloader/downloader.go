@@ -882,7 +882,9 @@ func (gd *GithubDownloader) Fetch(repoDir string) error {
 		util.StatusMessage(util.VERBOSITY_VERBOSE, "Fetching repo %s\n",
 			gd.Repo)
 
-		cmd := []string{"fetch", "--tags"}
+		// Force updating tags moved upstream, git refuses to do that
+		// otherwise and the fetch fails.
+		cmd := []string{"fetch", "--tags", "--force"}
 		if util.ShallowCloneDepth > 0 {
 			cmd = append(cmd, "--depth", strconv.Itoa(util.ShallowCloneDepth))
 		}
@@ -1077,7 +1079,9 @@ func NewGithubDownloader() *GithubDownloader {
 
 func (gd *GitDownloader) Fetch(repoDir string) error {
 	return gd.cachedFetch(func() error {
-		cmd := []string{"fetch", "--tags"}
+		// Force updating tags moved upstream, git refuses to do that
+		// otherwise and the fetch fails.
+		cmd := []string{"fetch", "--tags", "--force"}
 		if util.ShallowCloneDepth > 0 {
 			cmd = append(cmd, "--depth", strconv.Itoa(util.ShallowCloneDepth))
 		}
